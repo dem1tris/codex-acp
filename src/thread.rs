@@ -36,7 +36,8 @@ use codex_models_manager::manager::{ModelsManager, RefreshStrategy};
 use codex_protocol::{
     approvals::{
         ElicitationRequest, ElicitationRequestEvent, GuardianAssessmentAction,
-        GuardianCommandSource,
+        GuardianAssessmentDecisionSource, GuardianCommandSource, GuardianRiskLevel,
+        GuardianUserAuthorization,
     },
     config_types::TrustLevel,
     dynamic_tools::{DynamicToolCallOutputContentItem, DynamicToolCallRequest},
@@ -2367,6 +2368,7 @@ impl PromptState {
     fn guardian_assessment(&mut self, client: &SessionClient, event: GuardianAssessmentEvent) {
         let call_id = guardian_assessment_tool_call_id(&event.id);
         let status = guardian_assessment_tool_call_status(&event.status);
+        let title = guardian_assessment_title(&event);
         let content = guardian_assessment_content(&event);
         let raw_event = serde_json::json!(&event);
 
@@ -2374,7 +2376,7 @@ impl PromptState {
             GuardianAssessmentStatus::InProgress => {
                 if self.active_guardian_assessments.insert(event.id.clone()) {
                     client.send_tool_call(
-                        ToolCall::new(call_id, "Guardian Review")
+                        ToolCall::new(call_id, title)
                             .kind(ToolKind::Think)
                             .status(status)
                             .content(content)
@@ -2384,6 +2386,7 @@ impl PromptState {
                     client.send_tool_call_update(ToolCallUpdate::new(
                         call_id,
                         ToolCallUpdateFields::new()
+                            .title(title)
                             .status(status)
                             .content(content)
                             .raw_output(raw_event),
@@ -2398,13 +2401,14 @@ impl PromptState {
                     client.send_tool_call_update(ToolCallUpdate::new(
                         call_id,
                         ToolCallUpdateFields::new()
+                            .title(title)
                             .status(status)
                             .content(content)
                             .raw_output(raw_event),
                     ));
                 } else {
                     client.send_tool_call(
-                        ToolCall::new(call_id, "Guardian Review")
+                        ToolCall::new(call_id, title)
                             .kind(ToolKind::Think)
                             .status(status)
                             .content(content)
@@ -3978,30 +3982,67 @@ fn guardian_assessment_tool_call_status(status: &GuardianAssessmentStatus) -> To
     }
 }
 
+fn guardian_assessment_title(event: &GuardianAssessmentEvent) -> String {
+    let status = guardian_assessment_status_label(&event.status);
+    let mut title = format!("Guardian Review: {status}");
+
+    if let Some(summary) = guardian_action_summary(&event.action) {
+        title.push(' ');
+        title.push_str(&single_line_summary(&summary));
+    }
+
+    let mut qualifiers = Vec::new();
+    if let Some(level) = event.risk_level {
+        qualifiers.push(format!("risk: {}", guardian_risk_level_label(level)));
+    }
+    if let Some(authorization) = event.user_authorization {
+        qualifiers.push(format!(
+            "authorization: {}",
+            guardian_user_authorization_label(authorization)
+        ));
+    }
+
+    if !qualifiers.is_empty() {
+        title.push_str(" (");
+        title.push_str(&qualifiers.join("; "));
+        title.push(')');
+    }
+
+    title
+}
+
 fn guardian_assessment_content(event: &GuardianAssessmentEvent) -> Vec<ToolCallContent> {
     let mut lines = vec![format!(
-        "Status: {}",
-        match event.status {
-            GuardianAssessmentStatus::InProgress => "In progress",
-            GuardianAssessmentStatus::Approved => "Approved",
-            GuardianAssessmentStatus::Denied => "Denied",
-            GuardianAssessmentStatus::Aborted => "Aborted",
-            GuardianAssessmentStatus::TimedOut => "Timed out",
-        }
+        "- Status: {}",
+        guardian_assessment_status_label(&event.status)
     )];
 
     if let Some(summary) = guardian_action_summary(&event.action) {
-        lines.push(format!("Action: {summary}"));
+        lines.push(format!("- Action: {summary}"));
     }
 
     if let Some(level) = event.risk_level {
-        lines.push(format!("Risk: {}", format!("{level:?}").to_lowercase()));
+        lines.push(format!("- Risk: {}", guardian_risk_level_label(level)));
+    }
+
+    if let Some(authorization) = event.user_authorization {
+        lines.push(format!(
+            "- Authorization: {}",
+            guardian_user_authorization_label(authorization)
+        ));
+    }
+
+    if let Some(source) = event.decision_source {
+        lines.push(format!(
+            "- Decision source: {}",
+            guardian_decision_source_label(source)
+        ));
     }
 
     if let Some(rationale) = event.rationale.as_ref()
         && !rationale.trim().is_empty()
     {
-        lines.push(format!("Rationale: {rationale}"));
+        lines.push(format!("- Rationale: {rationale}"));
     }
 
     let content = vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
@@ -4009,6 +4050,44 @@ fn guardian_assessment_content(event: &GuardianAssessmentEvent) -> Vec<ToolCallC
     )))];
 
     content
+}
+
+fn guardian_assessment_status_label(status: &GuardianAssessmentStatus) -> &'static str {
+    match status {
+        GuardianAssessmentStatus::InProgress => "In progress",
+        GuardianAssessmentStatus::Approved => "Approved",
+        GuardianAssessmentStatus::Denied => "Denied",
+        GuardianAssessmentStatus::Aborted => "Aborted",
+        GuardianAssessmentStatus::TimedOut => "Timed out",
+    }
+}
+
+fn guardian_risk_level_label(level: GuardianRiskLevel) -> &'static str {
+    match level {
+        GuardianRiskLevel::Low => "low",
+        GuardianRiskLevel::Medium => "medium",
+        GuardianRiskLevel::High => "high",
+        GuardianRiskLevel::Critical => "critical",
+    }
+}
+
+fn guardian_user_authorization_label(authorization: GuardianUserAuthorization) -> &'static str {
+    match authorization {
+        GuardianUserAuthorization::Unknown => "unknown",
+        GuardianUserAuthorization::Low => "low",
+        GuardianUserAuthorization::Medium => "medium",
+        GuardianUserAuthorization::High => "high",
+    }
+}
+
+fn guardian_decision_source_label(source: GuardianAssessmentDecisionSource) -> &'static str {
+    match source {
+        GuardianAssessmentDecisionSource::Agent => "agent",
+    }
+}
+
+fn single_line_summary(summary: &str) -> String {
+    summary.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn guardian_action_summary(action: &GuardianAssessmentAction) -> Option<String> {
@@ -4408,6 +4487,136 @@ mod tests {
             guardian_action_summary(&action),
             Some("exec /bin/ls -l".to_string())
         );
+
+        Ok(())
+    }
+
+    fn guardian_review_event(
+        status: GuardianAssessmentStatus,
+    ) -> anyhow::Result<GuardianAssessmentEvent> {
+        Ok(GuardianAssessmentEvent {
+            id: "guardian-1".to_string(),
+            target_item_id: Some("item-1".to_string()),
+            turn_id: "turn-1".to_string(),
+            started_at_ms: 10,
+            completed_at_ms: Some(20),
+            status,
+            risk_level: Some(codex_protocol::approvals::GuardianRiskLevel::Low),
+            user_authorization: Some(codex_protocol::approvals::GuardianUserAuthorization::High),
+            rationale: Some(
+                "The command is explicitly allowed by the user and stays within the workspace."
+                    .to_string(),
+            ),
+            decision_source: Some(
+                codex_protocol::approvals::GuardianAssessmentDecisionSource::Agent,
+            ),
+            action: GuardianAssessmentAction::Execve {
+                source: GuardianCommandSource::UnifiedExec,
+                program: "/usr/bin/git".to_string(),
+                argv: vec![
+                    "/usr/bin/git".to_string(),
+                    "status".to_string(),
+                    "--short".to_string(),
+                ],
+                cwd: std::env::current_dir()?.try_into()?,
+            },
+        })
+    }
+
+    fn only_guardian_content_text(content: &[ToolCallContent]) -> &str {
+        assert_eq!(content.len(), 1);
+        let ToolCallContent::Content(Content {
+            content: ContentBlock::Text(TextContent { text, .. }),
+            ..
+        }) = &content[0]
+        else {
+            panic!("expected guardian details as a single text content block");
+        };
+        text
+    }
+
+    #[test]
+    fn test_guardian_title_is_single_line_preview_without_rationale() -> anyhow::Result<()> {
+        let event = guardian_review_event(GuardianAssessmentStatus::Approved)?;
+
+        let title = guardian_assessment_title(&event);
+
+        assert_eq!(
+            title,
+            "Guardian Review: Approved exec /usr/bin/git status --short (risk: low; authorization: high)"
+        );
+        assert!(!title.contains('\n'));
+        assert!(!title.contains("explicitly allowed"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_guardian_content_contains_expandable_details() -> anyhow::Result<()> {
+        let event = guardian_review_event(GuardianAssessmentStatus::Approved)?;
+
+        let content = guardian_assessment_content(&event);
+        let text = only_guardian_content_text(&content);
+
+        assert!(text.contains("Rationale: The command is explicitly allowed by the user"));
+        assert!(text.contains("Decision source: agent"));
+        assert!(text.contains("Action: exec /usr/bin/git status --short"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_guardian_final_update_keeps_details_with_raw_output() -> anyhow::Result<()> {
+        let session_id = SessionId::new("test");
+        let client = Arc::new(StubClient::new());
+        let session_client = SessionClient::with_client(session_id, client.clone(), Arc::default());
+        let thread = Arc::new(StubCodexThread::new());
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (message_tx, _message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prompt_state =
+            PromptState::new("submission-id".to_string(), thread, message_tx, response_tx);
+
+        prompt_state.guardian_assessment(
+            &session_client,
+            GuardianAssessmentEvent {
+                status: GuardianAssessmentStatus::InProgress,
+                risk_level: None,
+                user_authorization: None,
+                rationale: None,
+                decision_source: None,
+                completed_at_ms: None,
+                ..guardian_review_event(GuardianAssessmentStatus::InProgress)?
+            },
+        );
+        prompt_state.guardian_assessment(
+            &session_client,
+            guardian_review_event(GuardianAssessmentStatus::Approved)?,
+        );
+
+        let notifications = client.notifications.lock().unwrap();
+        let Some(SessionNotification {
+            update: SessionUpdate::ToolCallUpdate(update),
+            ..
+        }) = notifications.get(1)
+        else {
+            panic!("expected final guardian assessment to update the active tool call");
+        };
+
+        assert_eq!(
+            update.fields.title.as_deref(),
+            Some(
+                "Guardian Review: Approved exec /usr/bin/git status --short (risk: low; authorization: high)"
+            )
+        );
+        assert!(
+            update
+                .fields
+                .content
+                .as_ref()
+                .is_some_and(|content| !content.is_empty()),
+            "final update must keep content alongside raw_output so Zed does not surface raw JSON as output"
+        );
+        assert!(update.fields.raw_output.is_some());
 
         Ok(())
     }
